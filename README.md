@@ -36,4 +36,8 @@ npm run build          # Production static bundle in dist/
 
 ## Deploying to GitHub Pages
 
-`vite.config.ts` uses `base: "./"`, so the contents of `dist/` can be hosted directly from any subpath (including `https://<user>.github.io/bazecor-web/`) over HTTPS (required by WebSerial and Service Workers).
+Live URL (once enabled): `https://lbrooks.github.io/bazecor-web/`
+
+`vite.config.ts` uses `base: "./"`, so the static bundle works cleanly under a GitHub Pages subpath over HTTPS (required for WebSerial and Service Workers).
+
+Pushes to `main` automatically typecheck, test, build, and deploy via [pages.yml](.github/workflows/pages.yml). In your repository settings under **Settings → Pages**, set **Build and deployment → Source** to **GitHub Actions**.
