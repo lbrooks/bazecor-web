@@ -7,6 +7,7 @@ import {
   parseColormapRaw,
   parseCombosRaw,
   parseKeymapRaw,
+  parseMacrosMemory,
   parseMacrosRaw,
   parsePaletteRaw,
   parseSettingsFromCommands,
@@ -58,7 +59,11 @@ export class WebSerialTransport implements FocusTransport {
       dataBits: 8,
       stopBits: 1,
       parity: "none",
+      bufferSize: 16384,
     });
+    if (typeof port.setSignals === "function") {
+      await port.setSignals({ dataTerminalReady: true }).catch(() => undefined);
+    }
     return new WebSerialTransport(port);
   }
 
@@ -75,7 +80,6 @@ export class WebSerialTransport implements FocusTransport {
 
 interface PendingRequest {
   lines: string[];
-  buffer: string;
   resolve: (value: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -89,6 +93,7 @@ interface PendingRequest {
 export class FocusClient {
   private readonly transport: FocusTransport;
   private readonly timeoutMs: number;
+  private readonly drainQuietMs: number;
   private readonly memoryMap = new Map<string, string>();
   private readonly decoder = new TextDecoder("utf-8");
   private readonly encoder = new TextEncoder();
@@ -97,13 +102,22 @@ export class FocusClient {
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private queue: Promise<void> = Promise.resolve();
   private activeRequest: PendingRequest | null = null;
+  private rxBuffer = "";
+  private needsDrain = false;
+  private onDrainActivity: (() => void) | null = null;
+  private finishDrain: (() => void) | null = null;
   private readLoopDone = false;
   private closed = false;
   private onDisconnect?: () => void;
 
-  constructor(transport: FocusTransport, options: { timeoutMs?: number; onDisconnect?: () => void } = {}) {
+  constructor(
+    transport: FocusTransport,
+    options: { timeoutMs?: number; drainQuietMs?: number; onDisconnect?: () => void } = {},
+  ) {
     this.transport = transport;
     this.timeoutMs = options.timeoutMs ?? 5000;
+    this.drainQuietMs =
+      options.drainQuietMs ?? Math.min(250, Math.max(10, Math.floor(this.timeoutMs / 2)));
     this.onDisconnect = options.onDisconnect;
     this.reader = transport.readable.getReader();
     this.writer = transport.writable.getWriter();
@@ -130,6 +144,7 @@ export class FocusClient {
       }
     } finally {
       this.readLoopDone = true;
+      this.finishDrain?.();
       if (!this.closed) {
         this.rejectActive(new Error("Serial connection closed unexpectedly."));
         this.onDisconnect?.();
@@ -138,15 +153,21 @@ export class FocusClient {
   }
 
   private handleIncomingChunk(chunk: string): void {
+    if (this.onDrainActivity) {
+      this.onDrainActivity();
+      this.rxBuffer = "";
+      return;
+    }
+
     const req = this.activeRequest;
     if (!req) return;
 
-    req.buffer += chunk;
+    this.rxBuffer += chunk;
     // Normalize CRLF -> LF while splitting complete lines.
-    let newlineIdx = req.buffer.indexOf("\n");
+    let newlineIdx = this.rxBuffer.indexOf("\n");
     while (newlineIdx !== -1) {
-      let line = req.buffer.slice(0, newlineIdx);
-      req.buffer = req.buffer.slice(newlineIdx + 1);
+      let line = this.rxBuffer.slice(0, newlineIdx);
+      this.rxBuffer = this.rxBuffer.slice(newlineIdx + 1);
       if (line.endsWith("\r")) {
         line = line.slice(0, -1);
       }
@@ -161,7 +182,7 @@ export class FocusClient {
         return;
       }
       req.lines.push(line);
-      newlineIdx = req.buffer.indexOf("\n");
+      newlineIdx = this.rxBuffer.indexOf("\n");
     }
   }
 
@@ -170,6 +191,7 @@ export class FocusClient {
     if (!req) return;
     clearTimeout(req.timer);
     this.activeRequest = null;
+    this.rxBuffer = "";
     req.resolve(req.lines.join("\n").trim());
   }
 
@@ -178,7 +200,45 @@ export class FocusClient {
     if (!req) return;
     clearTimeout(req.timer);
     this.activeRequest = null;
+    this.rxBuffer = "";
     req.reject(err);
+  }
+
+  private async drainPendingInput(): Promise<void> {
+    if (this.closed || this.readLoopDone) {
+      this.rxBuffer = "";
+      this.needsDrain = false;
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let quietTimer: ReturnType<typeof setTimeout> | null = null;
+      let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (quietTimer) clearTimeout(quietTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        this.onDrainActivity = null;
+        this.finishDrain = null;
+        this.rxBuffer = "";
+        this.needsDrain = false;
+        resolve();
+      };
+
+      const resetQuiet = () => {
+        if (settled) return;
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(done, this.drainQuietMs);
+      };
+
+      this.onDrainActivity = resetQuiet;
+      this.finishDrain = done;
+      maxTimer = setTimeout(done, this.timeoutMs);
+      resetQuiet();
+    });
   }
 
   private sendRaw(cmd: string, args: readonly string[]): Promise<string> {
@@ -189,17 +249,27 @@ export class FocusClient {
         throw new Error("Serial connection is closed.");
       }
 
+      if (this.needsDrain) {
+        await this.drainPendingInput();
+      }
+
+      if (this.closed || this.readLoopDone || !this.writer) {
+        throw new Error("Serial connection is closed.");
+      }
+
       return new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
           if (this.activeRequest?.timer === timer) {
             this.activeRequest = null;
+            this.rxBuffer = "";
+            this.needsDrain = true;
           }
           reject(new Error(`Focus command timed out after ${this.timeoutMs}ms: ${cmd}`));
         }, this.timeoutMs);
 
+        this.rxBuffer = "";
         this.activeRequest = {
           lines: [],
-          buffer: "",
           resolve,
           reject,
           timer,
@@ -241,6 +311,7 @@ export class FocusClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.finishDrain?.();
     this.rejectActive(new Error("Connection closed."));
     try {
       await this.reader?.cancel();
@@ -322,6 +393,14 @@ export async function readWirelessBattery(client: FocusClient, spec: HardwareSpe
   return { leftLevel, rightLevel, leftStatus, rightStatus };
 }
 
+const CRITICAL_READ_COMMANDS = new Set([
+  "keymap.custom",
+  "palette",
+  "colormap.map",
+  "superkeys.map",
+  "macros.map",
+]);
+
 export async function loadKeyboardState(
   client: FocusClient,
   handshake: Awaited<ReturnType<typeof handshakeBoard>>,
@@ -330,12 +409,34 @@ export async function loadKeyboardState(
   const { boardId, spec, chipId, firmwareVersion, supportedCommands, capabilities } = handshake;
   const cmdSet = new Set(supportedCommands);
   const has = (cmd: string) => cmdSet.size === 0 || cmdSet.has(cmd);
-  const safeGet = async (cmd: string) => {
+
+  const resyncFocusStream = async (): Promise<void> => {
+    if (!chipId || chipId === "unknown-neuron" || !has("hardware.chip_id")) return;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const reply = (await client.noCacheCommand("hardware.chip_id")).trim();
+        if (reply === chipId) return;
+      } catch {
+        // Keep trying to re-align FIFO response stream.
+      }
+    }
+  };
+
+  const readCommand = async (cmd: string): Promise<string> => {
     if (!has(cmd)) return "";
     try {
       return await client.command(cmd);
     } catch {
-      return "";
+      await resyncFocusStream();
+      try {
+        return await client.noCacheCommand(cmd);
+      } catch (retryErr) {
+        if (CRITICAL_READ_COMMANDS.has(cmd)) {
+          const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          throw new Error(`Failed to read ${cmd} from keyboard: ${msg}`);
+        }
+        return "";
+      }
     }
   };
 
@@ -395,7 +496,7 @@ export async function loadKeyboardState(
   }
 
   for (const cmd of readList) {
-    const val = await safeGet(cmd);
+    const val = await readCommand(cmd);
     cmdMap.set(cmd, val);
   }
 
@@ -412,7 +513,7 @@ export async function loadKeyboardState(
     : createDefaultPalette();
 
   const colormap = parseColormapRaw(cmdMap.get("colormap.map") ?? "", totalLeds);
-  const macrosMemory = parseInt(cmdMap.get("macros.memory") ?? "", 10) || spec.defaultMacrosMemory;
+  const macrosMemory = parseMacrosMemory(cmdMap.get("macros.memory"), spec.defaultMacrosMemory);
 
   const combosRaw = cmdMap.get("combos.map") ?? "";
   const isLegacy = isLegacyCombosReply(combosRaw);

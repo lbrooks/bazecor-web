@@ -16,6 +16,7 @@ import {
   parseColormapRaw,
   parseCombosRaw,
   parseKeymapRaw,
+  parseMacrosMemory,
   parseMacrosRaw,
   parsePaletteRaw,
   parseSuperkeysRaw,
@@ -87,6 +88,17 @@ describe("superkeys", () => {
     expect(parsed[1].actions).toEqual([42, 17452, 1, 1, 1]);
     expect(parsed[1].name).toBe("BS/L3");
   });
+
+  it("stops cleanly at 0 0 before 65535 padding and rejects malformed >5-action first entry", () => {
+    const withPadding = "47 47 48 48 1 0 13 224 13 1 1 0 0 65535 65535 99 99 0 0";
+    const parsed = parseSuperkeysRaw(withPadding, ["Brackets", "J/Ctrl"]);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].actions).toEqual([47, 47, 48, 48, 1]);
+    expect(parsed[1].actions).toEqual([13, 224, 13, 1, 1]);
+
+    const tooManyActions = "1 2 3 4 5 6 0 0";
+    expect(parseSuperkeysRaw(tooManyActions)).toEqual([]);
+  });
 });
 
 describe("macros", () => {
@@ -125,6 +137,82 @@ describe("macros", () => {
     const empty = serializeMacros([], 128);
     expect(empty.split(" ")).toHaveLength(128);
     expect(parseMacrosRaw(empty)).toEqual([]);
+  });
+
+  it("stops at 0 0 before trailing 255 padding without emitting phantom macros", () => {
+    const wire = "8 4 8 5 0 8 6 0 0 " + Array<string>(32).fill("255").join(" ");
+    const parsed = parseMacrosRaw(wire, ["AB", "C"]);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({ id: 0, name: "AB", actions: [{ type: 8, keyCode: 4 }, { type: 8, keyCode: 5 }] });
+    expect(parsed[1]).toEqual({ id: 1, name: "C", actions: [{ type: 8, keyCode: 6 }] });
+  });
+
+  it("stops at 0 0 before stale deleted macro bytes in EEPROM", () => {
+    // Mirrors the Raise 2 full-backup.json layout: 3 active macros, "0 0", stale bytes, then 255s.
+    const m1 = "8 56 2 0 50 6 225 2 0 50 8 37 2 0 50 8 37 2 0 50 7 225 2 0 50 8 40";
+    const m2 = "6 225 2 0 50 8 54 2 0 50 8 56 2 0 50 7 225 2 0 50 8 19 2 0 50 8 11 2 0 50 8 19";
+    const m3 = "6 225 2 0 50 8 56 2 0 50 8 55 2 0 50 7 225";
+    const staleDeleted = "84 8 5 8 24 8 15 0 6 227 8 80 7 227 0 0 8 10 8 21 0 0 255 255 255";
+    const wire = `${m1} 0 ${m2} 0 ${m3} 0 0 ${staleDeleted}`;
+    const parsed = parseMacrosRaw(wire);
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0].actions).toHaveLength(11);
+    expect(parsed[1].actions).toHaveLength(13);
+    expect(parsed[2].actions).toHaveLength(7);
+  });
+
+  it("preserves embedded 0 0 bytes inside type 1 and type 2 macro actions", () => {
+    const macros = [
+      {
+        id: 0,
+        name: "ZeroTimings",
+        actions: [
+          { type: 2 as const, keyCode: 0 }, // Wait 0ms -> 2 0 0
+          { type: 1 as const, keyCode: [0, 0] as [number, number] }, // Interval 0..0 -> 1 0 0 0 0
+          { type: 8 as const, keyCode: 4 },
+        ],
+      },
+    ];
+    const wire = serializeMacros(macros, 2048) + " " + Array<string>(10).fill("255").join(" ");
+    expect(wire.startsWith("2 0 0 1 0 0 0 0 8 4 0 0")).toBe(true);
+    const parsed = parseMacrosRaw(wire, ["ZeroTimings"]);
+    expect(parsed).toEqual(macros);
+  });
+
+  it("returns empty array for empty terminator or malformed single-token non-opcode input", () => {
+    expect(parseMacrosRaw("0 0 255 255")).toEqual([]);
+    expect(parseMacrosRaw("80")).toEqual([]);
+  });
+
+  it("validates macros.memory and rejects shifted multi-token payloads", () => {
+    expect(parseMacrosMemory("2048", 1024)).toBe(2048);
+    expect(parseMacrosMemory("8 56 2 0 50", 2048)).toBe(2048);
+    expect(parseMacrosMemory("8", 2048)).toBe(2048);
+    expect(parseMacrosMemory("", 2048)).toBe(2048);
+    expect(parseMacrosMemory(undefined, 2048)).toBe(2048);
+
+    const backup = {
+      neuronID: "test-neuron",
+      neuron: {
+        id: "test-neuron",
+        name: "Raise 2",
+        layers: [],
+        macros: [],
+        superkeys: [],
+        device: {
+          info: { vendor: "Dygma", product: "Raise2", keyboardType: "ISO", displayName: "Dygma Raise 2 ISO" },
+          usb: { vendorId: 0x35ef, productId: 0x0021 },
+          wireless: true,
+        },
+      },
+      backup: [
+        { command: "macros.memory", data: "8 56 2 0 50" },
+        { command: "macros.map", data: "255 255 255" },
+      ],
+    };
+    const state = parseBazecorBackup(JSON.stringify(backup));
+    expect(state.macrosMemory).toBe(2048);
+    expect(state.macros).toEqual([]);
   });
 });
 
@@ -199,6 +287,21 @@ describe("Bazecor backup fixture round-trip", () => {
     expect(reParsed.keymap).toEqual(state.keymap);
     expect(reParsed.colormap).toEqual(state.colormap);
     expect(reParsed.palette).toEqual(state.palette);
+  });
+
+  it("parses Raise 2 full-backup.json fixture accurately when present", () => {
+    const fixturePath = path.resolve(__dirname, "../../../testing-json/full-backup.json");
+    if (!fs.existsSync(fixturePath)) return;
+    const raw = fs.readFileSync(fixturePath, "utf8");
+    const state = parseBazecorBackup(raw);
+    expect(state.boardId).toBe("raise2-iso");
+    expect(state.superkeys).toHaveLength(14);
+    expect(state.macros).toHaveLength(3);
+
+    const exported = exportBazecorBackup(state);
+    const reParsed = parseBazecorBackup(JSON.stringify(exported));
+    expect(reParsed.superkeys).toEqual(state.superkeys);
+    expect(reParsed.macros).toEqual(state.macros);
   });
 
   it("creates usable demo states for every board family", () => {

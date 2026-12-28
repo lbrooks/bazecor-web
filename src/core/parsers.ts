@@ -201,33 +201,36 @@ export function parseSuperkeysRaw(raw: string, storedNames: readonly string[] = 
     return [];
   }
 
-  // Stop at the list terminator "0 0"
-  const beforeEnd = trimmed.split(" 0 0")[0];
-  const superArray = beforeEnd
-    .split(/\s+/)
-    .filter((v) => v.length > 0)
-    .map(Number);
-
-  const superkeys: SuperkeyRecord[] = [];
+  const rawGroups: number[][] = [];
   let current: number[] = [];
 
-  for (const val of superArray) {
+  for (const val of tokens) {
     if (val === 0) {
+      if (current.length === 0) {
+        break;
+      }
+      rawGroups.push(current);
+      current = [];
+    } else if (val === 65535) {
       if (current.length > 0) {
-        superkeys.push(makeSuperkeyRecord(superkeys.length, current, storedNames[superkeys.length]));
+        rawGroups.push(current);
         current = [];
       }
+      break;
     } else if (Number.isFinite(val)) {
       current.push(val);
     }
   }
   if (current.length > 0) {
-    superkeys.push(makeSuperkeyRecord(superkeys.length, current, storedNames[superkeys.length]));
+    rawGroups.push(current);
   }
 
   // Guard against malformed / empty first entry (matching Bazecor parser).
-  if (superkeys.length === 0) return [];
-  return superkeys;
+  if (rawGroups.length === 0 || rawGroups[0].length === 0 || rawGroups[0].length > 5) {
+    return [];
+  }
+
+  return rawGroups.map((group, idx) => makeSuperkeyRecord(idx, group, storedNames[idx]));
 }
 
 function makeSuperkeyRecord(id: number, rawActions: number[], name?: string): SuperkeyRecord {
@@ -269,6 +272,14 @@ export function serializeSuperkeys(superkeys: readonly SuperkeyRecord[], boardIs
 
 // --- Macros ---
 
+export function parseMacrosMemory(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim() ?? "";
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 64) return fallback;
+  return parsed;
+}
+
 export function parseMacrosRaw(raw: string, storedNames: readonly string[] = []): MacroRecord[] {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "0" || trimmed === "0 0") return [];
@@ -282,20 +293,20 @@ export function parseMacrosRaw(raw: string, storedNames: readonly string[] = [])
     return [];
   }
 
-  // Stop at the list terminator "0 0".
+  // Stop at the list terminator "0 0" (after the per-macro "0" is consumed, the
+  // next outer-loop token being 0 marks the end of the macro list).
   const macros: MacroRecord[] = [];
   let iter = 0;
 
   while (iter < allTokens.length) {
-    // End of list if two consecutive zeros (or trailing single zero at EOF).
-    if (allTokens[iter] === 0 && (iter + 1 >= allTokens.length || allTokens[iter + 1] === 0)) {
+    if (allTokens[iter] === 0 || allTokens[iter] === 255 || Number.isNaN(allTokens[iter])) {
       break;
     }
 
     const actions: MacroAction[] = [];
     while (iter < allTokens.length) {
       const type = allTokens[iter];
-      if (type === 0) break;
+      if (type === 0 || type === 255) break;
 
       if (type === 1) {
         if (iter + 4 >= allTokens.length) {
@@ -334,14 +345,18 @@ export function parseMacrosRaw(raw: string, storedNames: readonly string[] = [])
       }
     }
 
-    macros.push({
-      id: macros.length,
-      name: storedNames[macros.length] ?? "",
-      actions,
-    });
+    if (actions.length > 0) {
+      macros.push({
+        id: macros.length,
+        name: storedNames[macros.length] ?? "",
+        actions,
+      });
+    }
 
     if (iter < allTokens.length && allTokens[iter] === 0) {
       iter += 1;
+    } else {
+      break;
     }
   }
 
@@ -841,7 +856,7 @@ export function parseBazecorBackup(jsonText: string): KeyboardState {
     capabilities.sk20 = true;
   }
 
-  const macrosMemory = parseInt(cmdMap.get("macros.memory") ?? "", 10) || spec.defaultMacrosMemory;
+  const macrosMemory = parseMacrosMemory(cmdMap.get("macros.memory"), spec.defaultMacrosMemory);
   const keymap = parseKeymapRaw(cmdMap.get("keymap.custom") ?? "", totalKeys);
   const defaultKeymap = cmdMap.has("keymap.default")
     ? parseKeymapRaw(cmdMap.get("keymap.default") ?? "", totalKeys)
